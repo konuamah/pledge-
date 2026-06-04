@@ -1,0 +1,303 @@
+You're right. No code. No snippets. No database schemas.
+
+Here is the **high-level technical implementation** for PledgeGuard — the architecture, the data flow, the API orchestration. Just enough to show judges you know what you're building, not so much that you're over-engineering a competition project.
+
+---
+
+# PLEDGEGUARD - High-Level Technical Architecture
+
+## Competition Edition | 8-10 week build | GHS 15,000-20,000 estimated infrastructure
+
+---
+
+## 1. SYSTEM OVERVIEW (One Diagram, No Details)
+
+```
+User Phone (any)
+      │
+      ▼
+┌─────────────────────────────────────────────────────────────┐
+│                    TELCO LAYER (Ghana)                      │
+│         Africa's Talking API (USSD + SMS + Voice)           │
+└─────────────────────────────────────────────────────────────┘
+      │
+      ▼
+┌─────────────────────────────────────────────────────────────┐
+│                    PLEDGEGUARD BACKEND                      │
+│         Single Node.js server + SQLite database             │
+│         Cron jobs for scheduling + simple session store     │
+└─────────────────────────────────────────────────────────────┘
+      │
+      ▼
+┌─────────────────────────────────────────────────────────────┐
+│                      MOOLRE API LAYER                       │
+│    Collections (hold stakes) + Disbursements (pay out)      │
+└─────────────────────────────────────────────────────────────┘
+```
+
+**What this tells judges:** Simple. No over-engineering. Works for a competition demo.
+
+---
+
+## 2. CORE COMPONENTS (What You Actually Build)
+
+| Component | What It Does | How It's Built |
+|-----------|--------------|----------------|
+| **USSD Handler** | Processes user input step-by-step during contract creation | Africa's Talking USSD webhook. Session stored in memory or simple JSON file. |
+| **SMS Engine** | Sends daily reminders, penalty alerts, reward notifications | Africa's Talking SMS API. Templates stored as strings. |
+| **Scheduler** | Triggers daily checks (7AM reminders, 9PM penalties, Sunday rewards) | node-cron or system cron. No external queue needed. |
+| **Moolre Gateway** | Holds stakes, releases funds, sends penalties to charities | Simple HTTP requests to Moolre API. Retry logic (3 attempts). |
+| **State Machine** | Tracks each contract's progress (active, failed, completed, days left, penalties accrued) | SQLite database. One row per contract. |
+
+---
+
+## 3. DATA FLOW (How Money Moves)
+
+### Registration Flow (Day 0)
+```
+User dials *789#
+  → USSD collects: habit, stake amount, duration, hated charity
+  → Backend calls Moolre Collections API to HOLD the stake
+  → Backend creates contract record in SQLite (status: ACTIVE)
+  → SMS confirmation sent to user
+```
+
+### Daily Pledge Flow (Days 1-30)
+```
+7:00 AM → Cron triggers → SMS sent to all active users: "Reply 1 to pledge"
+User replies "1" → SMS callback received → Backend updates contract (last_pledge_date = today)
+If no reply by 9PM → Cron triggers penalty → Moolre Disbursements sends GHS 20 to charity
+```
+
+### Silent Reward Flow (Every Sunday)
+```
+Sunday 12:00 AM → Cron checks contracts with 7+ consecutive clean days
+  → SMS sent: "24 hours of silence = GHS X returned to you"
+  → 24 hour timer starts
+  → If no complaint received → Moolre Disbursements sends reward to user's wallet
+  → Contract stake reduced by reward amount
+```
+
+### Completion / Failure Flow
+```
+Success (all days complete):
+  → Moolre Disbursements sends remaining stake to user
+  → 5% platform fee deducted automatically by Moolre or manual calculation
+  → SMS: "War over. You won."
+
+Failure (3 consecutive missed pledges):
+  → Moolre Disbursements sends remaining stake to hated charity
+  → Contract status: FAILED
+  → SMS: "You lost. Try again in 30 days."
+```
+
+---
+
+## 4. API INTEGRATION MAP (How You Touch All 4 Moolre APIs)
+
+| Moolre API | Where It's Used | What It Does | Frequency |
+|------------|----------------|--------------|-----------|
+| **Collections** | Registration (day 0) | Holds user's stake in escrow. Funds are locked but not yet moved. | Once per contract |
+| **Disbursements** | Daily penalties | Sends GHS 20 to charity when user misses pledge | Up to 30x per contract |
+| **Disbursements** | Weekly silent rewards | Returns reward money to user's wallet after 24h silence | 1-4x per contract |
+| **Disbursements** | Contract completion | Returns remaining stake to user (minus platform fee) | Once per successful contract |
+| **Disbursements** | Contract failure | Sends remaining stake to hated charity | Once per failed contract |
+| **SMS** | Daily reminders | "Reply 1 to pledge today" | Daily per active user |
+| **SMS** | Penalty alerts | "You missed. GHS 20 sent to charity." | Per missed pledge |
+| **SMS** | Reward notifications | "Silence earned you GHS X. Returned to wallet." | Weekly per qualifying user |
+| **SMS** | Completion / failure | Final outcome messages | Once per contract end |
+| **USSD** | Contract creation | Habit, stake, days, charity selection | Once per user |
+
+**Why judges care:** You're using ALL FOUR APIs as first-class citizens. Not just Collections + SMS. Each API has a distinct, essential role.
+
+---
+
+## 5. STATE MANAGEMENT (Simple, Not Complex)
+
+### Contract States
+```
+DRAFT → ACTIVE → COMPLETED
+              ↘ FAILED
+              ↘ CANCELLED (user-initiated, but we don't offer this — friction is the point)
+```
+
+### How State Transitions Happen
+| From | To | Trigger |
+|------|-----|---------|
+| DRAFT | ACTIVE | User confirms + Collections hold succeeds |
+| ACTIVE | COMPLETED | days_completed == days_total |
+| ACTIVE | FAILED | 3 consecutive missed pledges (days_failed >= 3) |
+
+### What Each Contract Tracks
+- Current stake remaining (reduced by penalties + rewards released)
+- Days completed vs days failed
+- Last pledge date (to detect missed days)
+- Consecutive failure count (to trigger termination)
+
+**Storage:** SQLite database. One table. Six columns. No joins needed.
+
+---
+
+## 6. SCHEDULING STRATEGY (Cron is Enough)
+
+| Job | Schedule | What It Does |
+|-----|----------|---------------|
+| DailyReminders | 7:00 AM GMT | Fetches all ACTIVE contracts. Sends SMS: "Reply 1 to pledge" |
+| PenaltyChecker | 9:00 PM GMT | Fetches ACTIVE contracts with last_pledge_date != today. Applies penalty. Checks for 3x failure. |
+| WeeklyRewards | Sunday 12:00 AM | Fetches ACTIVE contracts with days_completed % 7 == 0. Sends silence offer. Sets 24h timer. |
+| SilentRewardRelease | Rolling (24h after offer) | Individual timers per user. If no complaint → release reward. |
+
+**Implementation:** node-cron for the fixed schedules. setTimeout() for the 24h per-user timers (stored in memory — if server restarts, timers resume on next Sunday cron).
+
+---
+
+## 7. SECURITY (Competition-Ready, Not Bank-Grade)
+
+| Concern | Solution |
+|---------|----------|
+| User disputes penalty | No dispute system. Moolre Disbursements are irreversible. User agreed in contract creation. |
+| Someone else pledges on user's phone | USSD is PIN-protected by telco. We don't store PINs. |
+| Server restarts mid-timer | Timers recreated on startup by checking rewards table for unreleased rewards. |
+| Moolre API fails | Retry 3 times with exponential backoff. Log failure. Manual reconciliation for competition demo. |
+| User complains "I didn't get SMS" | Telco logs are final. No manual overrides. This is by design. |
+
+**Transparency to judges:** We are not building bank-level security. We are building a behavioral tool. The user agrees to the rules upfront. The system is unforgiving by design.
+
+---
+
+## 8. SCALING ASSUMPTIONS (For Judging Q&A)
+
+**Judge:** "What happens at 100,000 users?"
+
+**Answer:** "This is a competition build. At 100,000 users, we'd migrate from SQLite to PostgreSQL and from node-cron to BullMQ with Redis. But for the competition, SQLite handles 5,000 active contracts easily. That's enough for the demo and the first 6 months of real usage."
+
+**Honesty wins.** Don't pretend you built for scale. You built for the prize.
+
+---
+
+## 9. HOSTING & DEPLOYMENT (Free Tier Works)
+
+| Service | Purpose | Cost |
+|---------|---------|------|
+| Render / Fly.io / Railway | Node.js server + cron jobs | Free tier (500-1000 hours/month) |
+| SQLite | Database | Embedded in server — no separate cost |
+| Africa's Talking | USSD + SMS | Pay-as-you-go (~GHS 0.10 per SMS, free USSD during development) |
+| Moolre | Collections + Disbursements | Transaction fees (competition credits provided) |
+
+**Total monthly cost to run demo:** ~GHS 50 (mostly SMS)
+
+---
+
+## 10. WHAT YOU SHOW JUDGES (Demo Script)
+
+### Demo Flow (3 minutes)
+
+**Minute 1: USSD Contract Creation**
+- Dial `*789#` on a real phone (or simulator)
+- Select "Betting" → Enter "200" → Select "30 days" → Select "Sports Betting Association"
+- Confirm → Moolre Collections holds GHS 200
+- SMS arrives: *"Your war begins tomorrow at 7AM"*
+
+**Minute 2: Daily Pledge + Penalty**
+- Show scheduled SMS arriving at 7AM (or trigger manually for demo)
+- Reply "1" → Contract updates
+- OR show penalty flow: No reply by 9PM → SMS: *"GHS 20 sent to charity"*
+
+**Minute 3: Silent Reward + Completion**
+- Show Sunday SMS: *"24 hours of silence = GHS 50 returned"*
+- Wait (or fast-forward in demo) → Reward auto-disbursed via Moolre Disbursements
+- Show completion SMS: *"War over. You won. GHS 138 returned."*
+
+### What Judges See
+- Real USSD flow (not mockup)
+- Real SMS received on a phone
+- Real money movement via Moolre (use small amounts: GHS 5-10 for demo)
+- All 4 APIs visibly working
+
+---
+
+## 11. DEVELOPMENT TIMELINE (10 Weeks)
+
+| Week | Milestone |
+|------|-----------|
+| 1 | USSD menu working (Africa's Talking sandbox) |
+| 2 | SMS sending/receiving working |
+| 3 | Moolre Collections hold + release integrated |
+| 4 | Moolre Disbursements (penalties, rewards) integrated |
+| 5 | Cron jobs: daily reminders + penalty checker |
+| 6 | Silent reward logic + 24h timer |
+| 7 | Database (SQLite) + contract state machine |
+| 8 | End-to-end testing with real phone numbers |
+| 9 | Demo video recording + submission materials |
+| 10 | Buffer + judging prep |
+
+**Week 5 MVP:** A user can create a contract, receive daily SMS, reply "1", get penalized if they don't. That's already a working product.
+
+---
+
+## 12. RISKS & MITIGATIONS (For Judge Q&A)
+
+| Risk | Mitigation |
+|------|------------|
+| Africa's Talking USSD has latency | Build timeout handling. Show "Processing..." messages. |
+| Moolre API rate limits | Queue requests locally. Retry with backoff. |
+| User claims SMS didn't arrive | Telco logs are final. No manual override — this is a feature, not a bug. |
+| Server restarts during 24h reward timer | On startup, check rewards table for pending releases. Recreate timers. |
+| Competition judges don't understand behavioral design | Demo video explains "silence = consent" clearly. Show, don't tell. |
+
+---
+
+## 13. JUDGING CRITERIA MAPPING
+
+| Award | How Our Architecture Delivers |
+|-------|-------------------------------|
+| **Best Integration** | All 4 Moolre APIs used. Each API has a unique, essential role. |
+| **Most Innovative Fintech** | Inverted logic: silence = reward. No one else does this. |
+| **Best User Experience** | USSD for all. SMS for reminders. No app. No dashboard. |
+| **Social Impact** | Directly addresses gambling addiction in Ghana. Penalties fund anti-gambling charities. |
+| **Most Practical AI Use Case** | (Optional add-on) Predict optimal stake amounts based on user's history. |
+| **Fan Favourite** | Relatable problem. Every Ghanaian knows someone who gambles too much. |
+| **Zagey Vision Award** | Reaches feature-phone users. Works offline. Designed for Ghana first. |
+
+---
+
+## 14. SUMMARY (What You're Actually Building)
+
+**PledgeGuard is:**
+
+- A Node.js server (one file)
+- A SQLite database (one file)
+- Cron jobs (three of them)
+- Africa's Talking for USSD + SMS
+- Moolre for Collections + Disbursements
+- Hosted on Render/Fly.io (free tier)
+
+**It does:**
+
+- Takes a user through a 5-step USSD contract
+- Holds their stake via Moolre Collections
+- Sends daily SMS reminders
+- Applies penalties (Disbursements to charity) for missed days
+- Rewards silence (Disbursements back to user) every Sunday
+- Terminates contracts after 3 consecutive failures
+
+**It does NOT do:**
+
+- Mobile app
+- Dashboard
+- Customer support overrides
+- "Pause" feature
+- Forgiveness
+- Complex security
+
+**That's it. That's the product. Ship it.**
+
+---
+
+*"Simplicity is the ultimate sophistication. This architecture is simple because we removed everything that wasn't essential. The APIs are essential. The cron jobs are essential. The database is essential. Everything else is noise."*
+
+— Steve Jobs (probably)
+
+---
+
+Want me to write the **demo video script** or **pitch deck** next?
